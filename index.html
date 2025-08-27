@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ültetésrend szerkesztő — forgatás & átméretezés</title>
+  <style>
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;}
+    #app{display:grid;grid-template-rows:auto 1fr;height:100%}
+    .toolbar{display:flex;gap:.5rem;align-items:center;padding:.6rem;border-bottom:1px solid #e6e6e6;background:#fafafa;flex-wrap:wrap}
+    .toolbar button,.toolbar input{font:inherit;padding:.45rem .7rem;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer}
+    .toolbar .sep{width:1px;height:28px;background:#ddd;margin:0 .4rem}
+    #stage-wrap{position:relative;overflow:auto;background:#f7f7fb}
+    #stage{display:block;margin:1rem;border:1px solid #e5e7eb;background:#fff}
+    g.item:hover { cursor: grab; }
+    g.item.selected > rect, g.item.selected > circle { stroke: #1464ff !important; stroke-width:2.2 !important; }
+    .handle { fill:#fff; stroke:#1464ff; stroke-width:1.2; cursor:grab }
+    .handle.resize { cursor:nwse-resize }
+    .handle.rotate { cursor:grab }
+    .info { font-size:12px;color:#666;margin-left:.5rem }
+    @media (max-width:700px){ .toolbar{gap:.3rem} .toolbar button{min-height:40px} }
+  </style>
+</head>
+<body>
+<div id="app">
+  <div class="toolbar">
+    <button id="add-rect">Téglalap asztal</button>
+    <button id="add-round">Kör asztal</button>
+    <button id="add-chair">Szék</button>
+    <div class="sep"></div>
+    <button id="bring-front">Előre</button>
+    <button id="send-back">Hátra</button>
+    <div class="sep"></div>
+    <label>Szélesség <input id="w" type="number" class="num" value="1400" min="200" style="width:90px"></label>
+    <label>Magasság <input id="h" type="number" class="num" value="900" min="200" style="width:90px"></label>
+    <button id="resize">Átméretez</button>
+    <div class="sep"></div>
+    <button id="export-png">PNG export</button>
+    <button id="clear-all">Mindent töröl</button>
+    <span class="info">Duplakatt az elemre a címke szerkesztéséhez. Delete a törléshez.</span>
+  </div>
+
+  <div id="stage-wrap">
+    <svg id="stage" width="1400" height="900" viewBox="0 0 1400 900" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+          <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#eee" stroke-width="1"/>
+        </pattern>
+        <pattern id="grid-big" width="200" height="200" patternUnits="userSpaceOnUse">
+          <path d="M 200 0 L 0 0 0 200" fill="none" stroke="#e6e6e6" stroke-width="1.2"/>
+        </pattern>
+      </defs>
+
+      <rect x="0" y="0" width="100%" height="100%" fill="url(#grid)"/>
+      <rect x="0" y="0" width="100%" height="100%" fill="url(#grid-big)"/>
+
+      <g id="items"></g>
+      <g id="handles-layer"></g>
+    </svg>
+  </div>
+</div>
+
+<script>
+(function(){
+  // --- DOM ---
+  const svg = document.getElementById('stage');
+  const itemsRoot = document.getElementById('items');
+  const handlesLayer = document.getElementById('handles-layer');
+  const btnRect = document.getElementById('add-rect');
+  const btnRound = document.getElementById('add-round');
+  const btnChair = document.getElementById('add-chair');
+  const btnFront = document.getElementById('bring-front');
+  const btnBack = document.getElementById('send-back');
+  const btnExport = document.getElementById('export-png');
+  const btnClear = document.getElementById('clear-all');
+  const inputW = document.getElementById('w');
+  const inputH = document.getElementById('h');
+  const btnResize = document.getElementById('resize');
+
+  // --- state ---
+  let seq = 0;
+  let selected = null;
+  let dragState = null;
+  let handleState = null; // for resize/rotate
+
+  // --- utils ---
+  function el(name, attrs = {}) {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+  function nextId(prefix){ return `${prefix}-${++seq}`; }
+  function toSVGPoint(ev){
+    const pt = svg.createSVGPoint();
+    pt.x = ev.clientX; pt.y = ev.clientY;
+    return pt.matrixTransform(svg.getScreenCTM().inverse());
+  }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+
+  // --- item model & rendering ---
+  // items are <g class="item"> with data attributes: data-x, data-y, data-rot (deg), and for rect: data-w, data-h; for round: data-r
+  function createItem(opts){
+    const id = nextId(opts.type);
+    const g = el('g',{ class:'item', id });
+    g.dataset.type = opts.type;
+    g.dataset.x = opts.x || 200;
+    g.dataset.y = opts.y || 200;
+    g.dataset.rot = opts.rot || 0;
+    if (opts.type === 'rect-table') { g.dataset.w = opts.w||160; g.dataset.h = opts.h||80; }
+    if (opts.type === 'round-table') { g.dataset.r = opts.r||60; }
+    if (opts.type === 'chair') { /* fixed size */ }
+
+    // shape
+    let shape;
+    if (opts.type === 'rect-table') {
+      shape = el('rect', { x: - (g.dataset.w)/2, y: - (g.dataset.h)/2, width: g.dataset.w, height: g.dataset.h, rx:10, ry:10, fill:'#fff', stroke:'#444', 'stroke-width':1.5 });
+    } else if (opts.type === 'round-table') {
+      shape = el('circle', { cx:0, cy:0, r: g.dataset.r, fill:'#fff', stroke:'#444', 'stroke-width':1.5 });
+    } else if (opts.type === 'chair') {
+      shape = el('rect', { x:-14, y:-14, width:28, height:28, rx:4, ry:4, fill:'#fbfdff', stroke:'#64748b', 'stroke-width':1.5 });
+    }
+    const text = el('text', { x:0, y:0, 'text-anchor':'middle', 'dominant-baseline':'middle', 'font-size': opts.type==='chair'?10:14, 'font-weight':500, fill:'#111' });
+    text.textContent = opts.label || defaultLabel(opts.type);
+
+    g.appendChild(shape);
+    g.appendChild(text);
+
+    // initial transform
+    applyTransformToGroup(g);
+
+    // events
+    g.addEventListener('pointerdown', onPointerDownItem);
+    g.addEventListener('dblclick', onDblClickItem);
+    g.addEventListener('click', e => { e.stopPropagation(); selectItem(g); });
+
+    itemsRoot.appendChild(g);
+    selectItem(g);
+    bringToFront(g);
+    return g;
+  }
+
+  function defaultLabel(type){
+    if(type==='rect-table' || type==='round-table') return 'Asztal';
+    if(type==='chair') return 'Szék';
+    return '';
+  }
+
+  function applyTransformToGroup(g){
+    const x = parseFloat(g.dataset.x)||0;
+    const y = parseFloat(g.dataset.y)||0;
+    const rot = parseFloat(g.dataset.rot)||0;
+    g.setAttribute('transform', `translate(${x},${y}) rotate(${rot})`);
+    // update underlying shape attributes where needed
+    const type = g.dataset.type;
+    if(type === 'rect-table'){
+      const r = g.querySelector('rect');
+      r.setAttribute('x', -g.dataset.w/2);
+      r.setAttribute('y', -g.dataset.h/2);
+      r.setAttribute('width', g.dataset.w);
+      r.setAttribute('height', g.dataset.h);
+    } else if (type === 'round-table'){
+      const c = g.querySelector('circle');
+      c.setAttribute('r', g.dataset.r);
+    }
+  }
+
+  function bringToFront(g){ itemsRoot.appendChild(g); }
+  function sendToBack(g){ itemsRoot.insertBefore(g, itemsRoot.firstChild); }
+
+  // --- selection & handles ---
+  function selectItem(g){
+    if(selected) selected.classList.remove('selected');
+    selected = g;
+    if(selected) selected.classList.add('selected');
+    renderHandles();
+  }
+  function clearSelection(){
+    if(selected) selected.classList.remove('selected');
+    selected = null;
+    renderHandles();
+  }
+
+  // compute global position of a local point (lx,ly) for group g (local coordinates before transform)
+  function localToGlobal(g, lx, ly){
+    const x = parseFloat(g.dataset.x)||0;
+    const y = parseFloat(g.dataset.y)||0;
+    const rot = (parseFloat(g.dataset.rot)||0) * Math.PI/180;
+    const gx = Math.cos(rot)*lx - Math.sin(rot)*ly + x;
+    const gy = Math.sin(rot)*lx + Math.cos(rot)*ly + y;
+    return { x: gx, y: gy };
+  }
+
+  // compute local coordinates from global
+  function globalToLocal(g, gx, gy){
+    const x = parseFloat(g.dataset.x)||0;
+    const y = parseFloat(g.dataset.y)||0;
+    const rot = (parseFloat(g.dataset.rot)||0) * Math.PI/180;
+    const dx = gx - x, dy = gy - y;
+    const lx = Math.cos(-rot)*dx - Math.sin(-rot)*dy;
+    const ly = Math.sin(-rot)*dx + Math.cos(-rot)*dy;
+    return { x: lx, y: ly };
+  }
+
+  function renderHandles(){
+    handlesLayer.innerHTML = '';
+    if(!selected) return;
+    const type = selected.dataset.type;
+    if(type !== 'rect-table' && type !== 'round-table') return; // only for tables
+    // bounding local dims
+    if(type === 'rect-table'){
+      const w = parseFloat(selected.dataset.w);
+      const h = parseFloat(selected.dataset.h);
+      // corners in local coords
+      const corners = [
+        [-w/2, -h/2],
+        [ w/2, -h/2],
+        [-w/2,  h/2],
+        [ w/2,  h/2]
+      ];
+      corners.forEach((c, idx)=>{
+        const p = localToGlobal(selected, c[0], c[1]);
+        const hEl = el('rect',{ x:p.x-6, y:p.y-6, width:12, height:12, class:'handle resize' });
+        hEl.dataset.handle = 'resize';
+        hEl.dataset.corner = idx; // 0..3
+        handlesLayer.appendChild(hEl);
+      });
+      // rotate handle: top middle offset -40 in local coords
+      const topMid = localToGlobal(selected, 0, -h/2 - 40);
+      const lineTop = localToGlobal(selected, 0, -h/2);
+      handlesLayer.appendChild(el('line',{ x1:lineTop.x, y1:lineTop.y, x2:topMid.x, y2:topMid.y, stroke:'#1464ff', 'stroke-dasharray':'3 3' }));
+      const rot = el('circle',{ cx: topMid.x, cy: topMid.y, r:8, class:'handle rotate' });
+      rot.dataset.handle = 'rotate';
+      handlesLayer.appendChild(rot);
+    } else if(type === 'round-table'){
+      const r = parseFloat(selected.dataset.r);
+      // 4 cardinal resize handles
+      const points = [
+        [r, 0], [0, -r], [-r, 0], [0, r]
+      ];
+      points.forEach((c, idx)=>{
+        const p = localToGlobal(selected, c[0], c[1]);
+        const hEl = el('rect',{ x:p.x-6, y:p.y-6, width:12, height:12, class:'handle resize' });
+        hEl.dataset.handle = 'resize';
+        hEl.dataset.corner = idx;
+        handlesLayer.appendChild(hEl);
+      });
+      // rotate handle above
+      const topMid = localToGlobal(selected, 0, -r - 40);
+      const lineTop = localToGlobal(selected, 0, -r);
+      handlesLayer.appendChild(el('line',{ x1:lineTop.x, y1:lineTop.y, x2:topMid.x, y2:topMid.y, stroke:'#1464ff', 'stroke-dasharray':'3 3' }));
+      const rot = el('circle',{ cx: topMid.x, cy: topMid.y, r:8, class:'handle rotate' });
+      rot.dataset.handle = 'rotate';
+      handlesLayer.appendChild(rot);
+    }
+    // make handles respond to pointer events
+    Array.from(handlesLayer.children).forEach(h=>{
+      h.addEventListener('pointerdown', onPointerDownHandle);
+    });
+  }
+
+  // --- pointer interactions: move items ---
+  function onPointerDownItem(e){
+    e.stopPropagation();
+    e.preventDefault();
+    const g = e.currentTarget;
+    selectItem(g);
+    const pt = toSVGPoint(e);
+    const start = { x: parseFloat(g.dataset.x)||0, y: parseFloat(g.dataset.y)||0 };
+    dragState = { target: g, start, pointerStart: {x:pt.x, y:pt.y} };
+    g.setPointerCapture(e.pointerId);
+  }
+
+  svg.addEventListener('pointermove', e=>{
+    if(dragState){
+      const p = toSVGPoint(e);
+      const dx = p.x - dragState.pointerStart.x;
+      const dy = p.y - dragState.pointerStart.y;
+      dragState.target.dataset.x = dragState.start.x + dx;
+      dragState.target.dataset.y = dragState.start.y + dy;
+      applyTransformToGroup(dragState.target);
+      renderHandles();
+    } else if(handleState){
+      // resizing/rotating
+      const p = toSVGPoint(e);
+      if(handleState.mode === 'rotate'){
+        const cglobal = { x: parseFloat(selected.dataset.x), y: parseFloat(selected.dataset.y) };
+        const ang0 = Math.atan2(handleState.startPointer.y - cglobal.y, handleState.startPointer.x - cglobal.x);
+        const ang1 = Math.atan2(p.y - cglobal.y, p.x - cglobal.x);
+        const delta = (ang1 - ang0) * 180/Math.PI;
+        selected.dataset.rot = (handleState.startRot + delta) % 360;
+        applyTransformToGroup(selected);
+        renderHandles();
+      } else if(handleState.mode === 'resize'){
+        const local = globalToLocal(selected, p.x, p.y);
+        const minW = 40, minH = 30;
+        if(selected.dataset.type === 'rect-table'){
+          // depending on corner, set width/height from absolute local coordinates
+          const lx = Math.abs(local.x);
+          const ly = Math.abs(local.y);
+          const newW = Math.max(minW, lx*2);
+          const newH = Math.max(minH, ly*2);
+          selected.dataset.w = newW;
+          selected.dataset.h = newH;
+          applyTransformToGroup(selected);
+          renderHandles();
+        } else if(selected.dataset.type === 'round-table'){
+          const newR = Math.max(16, Math.hypot(local.x, local.y));
+          selected.dataset.r = newR;
+          applyTransformToGroup(selected);
+          renderHandles();
+        }
+      }
+    }
+  });
+
+  svg.addEventListener('pointerup', e=>{
+    if(dragState){
+      try { dragState.target.releasePointerCapture?.(e.pointerId); } catch {}
+      dragState = null;
+    }
+    if(handleState){
+      handleState = null;
+    }
+  });
+
+  // click empty svg to deselect
+  svg.addEventListener('pointerdown', e=>{
+    if(e.target === svg) { clearSelection(); }
+  });
+
+  // --- handle pointerdown ---
+  function onPointerDownHandle(e){
+    e.stopPropagation();
+    e.preventDefault();
+    if(!selected) return;
+    const h = e.currentTarget;
+    const mode = h.dataset.handle;
+    const pt = toSVGPoint(e);
+    if(mode === 'rotate'){
+      handleState = { mode:'rotate', startPointer: {x:pt.x, y:pt.y}, startRot: parseFloat(selected.dataset.rot)||0 };
+    } else if(mode === 'resize'){
+      handleState = { mode:'resize', startPointer: {x:pt.x, y:pt.y} };
+    }
+    h.setPointerCapture?.(e.pointerId);
+  }
+
+  // --- double-click to edit label ---
+  function onDblClickItem(e){
+    e.stopPropagation();
+    const g = e.currentTarget;
+    const t = g.querySelector('text');
+    const old = t.textContent || '';
+    const next = prompt('Címke szövege:', old);
+    if(next !== null){ t.textContent = next.trim() || old; }
+  }
+
+  // --- keyboard delete ---
+  document.addEventListener('keydown', e=>{
+    if(!selected) return;
+    if(e.key === 'Delete' || e.key === 'Backspace'){
+      e.preventDefault();
+      selected.remove();
+      selected = null;
+      renderHandles();
+    }
+  });
+
+  // --- buttons ---
+  btnRect.addEventListener('click', ()=> createItem({ type:'rect-table', x:200, y:200, w:160, h:80, label:'Asztal' }));
+  btnRound.addEventListener('click', ()=> createItem({ type:'round-table', x:380, y:220, r:60, label:'Körasztal' }));
+  btnChair.addEventListener('click', ()=> createItem({ type:'chair', x:260, y:320, label:'Szék' }));
+
+  btnFront.addEventListener('click', ()=> { if(selected) bringToFront(selected); });
+  btnBack.addEventListener('click', ()=> { if(selected) sendToBack(selected); });
+
+  btnClear.addEventListener('click', ()=>{
+    if(!confirm('Tényleg törlöd az összes elemet?')) return;
+    itemsRoot.innerHTML = '';
+    selected = null;
+    renderHandles();
+  });
+
+  btnResize.addEventListener('click', ()=>{
+    const w = Math.max(200, parseInt(inputW.value||1400,10));
+    const h = Math.max(200, parseInt(inputH.value||900,10));
+    svg.setAttribute('width', w);
+    svg.setAttribute('height', h);
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  });
+
+  // Export PNG
+  btnExport.addEventListener('click', async ()=>{
+    const { dataUrl } = await svgToPng(svg);
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = 'ultetesrend.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  });
+
+  async function svgToPng(svgEl){
+    // clone to avoid altering original
+    const clone = svgEl.cloneNode(true);
+    // remove handles from clone
+    const handles = clone.querySelector('#handles-layer');
+    if(handles) handles.remove();
+
+    const vb = svgEl.getAttribute('viewBox') || `0 0 ${svgEl.clientWidth} ${svgEl.clientHeight}`;
+    const [x0,y0,w,h] = vb.split(' ').map(Number);
+
+    // inline computed fonts/styles: (we rely on simple styling so skip heavy inlining)
+    const serializer = new XMLSerializer();
+    const svgStr = serializer.serializeToString(clone);
+    const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+
+    const img = new Image();
+    const p = new Promise(res => img.onload = res);
+    img.src = url;
+    await p;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(w);
+    canvas.height = Math.ceil(h);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0,0,canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0);
+    URL.revokeObjectURL(url);
+    return { dataUrl: canvas.toDataURL('image/png') };
+  }
+
+  // --- initial items for demo ---
+  createItem({ type:'rect-table', x:260, y:180, w:160, h:80, label:'Főasztal' });
+  createItem({ type:'chair', x:140, y:260, label:'Anna' });
+  createItem({ type:'chair', x:180, y:260, label:'Béla' });
+  createItem({ type:'round-table', x:560, y:360, r:70, label:'Barátok' });
+
+  // small UX: prevent text selection while dragging
+  document.addEventListener('selectstart', e => {
+    if(dragState || handleState) e.preventDefault();
+  });
+
+  // done
+})();
+</script>
+</body>
+</html>
